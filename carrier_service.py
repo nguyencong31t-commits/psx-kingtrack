@@ -1,10 +1,12 @@
 """
-Module Carrier Service: Hỗ trợ tra cứu vận đơn đa hãng (SPX, VNPost/EMS, GHTK, ViettelPost)
+Module Carrier Service: Hỗ trợ tra cứu vận đơn đa hãng (SPX, VNPost/EMS, GHTK, LEX, J&T, FUTA)
+và nhận diện thông báo rõ các hãng chưa hỗ trợ tự động (ViettelPost, GHN, BEST Express).
 Chuẩn hóa dữ liệu hành trình, tự động nhận diện hãng và format giao diện thông báo đồng bộ.
 """
 
 import os
 import re
+import ssl
 import html
 import time
 import json
@@ -13,7 +15,7 @@ import base64
 import threading
 import logging
 from datetime import datetime, timezone, timedelta
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 
 # Xử lý hình ảnh và OCR cho hệ thống giải Captcha đa hãng tự động
 try:
@@ -82,7 +84,12 @@ CARRIER_NAMES = {
     "SPX": "SPX Express",
     "VNPOST": "VNPost / EMS",
     "GHTK": "GHTK",
+    "LEX": "LEX / Lazada Express",
+    "JT": "J&T Express",
+    "FUTA": "FUTA Express",
     "VTP": "ViettelPost",
+    "GHN": "GHN",
+    "BEST": "BEST Express",
     "UNKNOWN": "Vận chuyển"
 }
 
@@ -90,7 +97,12 @@ CARRIER_ICONS = {
     "SPX": "🔔",
     "VNPOST": "📮",
     "GHTK": "⚡",
+    "LEX": "🟣",
+    "JT": "🚚",
+    "FUTA": "🟠",
     "VTP": "🔴",
+    "GHN": "🟧",
+    "BEST": "🟡",
     "UNKNOWN": "📦"
 }
 
@@ -98,8 +110,58 @@ CARRIER_URL_TEMPLATES = {
     "SPX": "https://spx.vn/track?{code}",
     "VNPOST": "https://ems.com.vn/tra-cuu-buu-gui?code={code}",
     "GHTK": "https://i.ghtk.vn/{code}",
-    "VTP": "https://viettelpost.com.vn/tra-cuu-hanh-trinh-don/?order={code}"
+    "LEX": "https://lex.vn/tracking",
+    "JT": "https://jtexpress.vn/vi/tracking",
+    "FUTA": "https://futaexpress.vn/",
+    "VTP": "https://viettelpost.com.vn/tra-cuu-hanh-trinh-don/?order={code}",
+    "GHN": "https://donhang.ghn.vn/?order_code={code}",
+    "BEST": "https://www.best-inc.vn/track"
 }
+
+# Các hãng bị chặn Captcha / WAF / IP không hỗ trợ theo dõi tự động miễn phí
+UNSUPPORTED_CARRIERS = {"VTP", "GHN", "BEST"}
+
+UNSUPPORTED_SHORT_MESSAGES = {
+    "VTP": "Đơn hàng của vtpost không hỗ trợ",
+    "GHN": "Đơn hàng của GHN không hỗ trợ tự động (yêu cầu Cloudflare Captcha)",
+    "BEST": "Đơn hàng của BEST Express không hỗ trợ tự động (yêu cầu Captcha)"
+}
+
+def get_unsupported_message(carrier: str, code: str = "") -> str:
+    """Trả về thông báo HTML sạch (không link web) cho các hãng chưa hỗ trợ tự động."""
+    c = (carrier or "").upper()
+    short = UNSUPPORTED_SHORT_MESSAGES.get(c, f"Đơn hàng của {CARRIER_NAMES.get(c, c)} không hỗ trợ")
+    if code:
+        return f"❌ <b>{html.escape(short)}.</b>\n📦 Mã đơn: <code>{html.escape(code)}</code>"
+    return f"❌ <b>{html.escape(short)}.</b>"
+
+def format_check_command(code: str) -> str:
+    """Chuyển mã vận đơn thành lệnh /check_... bấm được trên Telegram (thay '-' và '.' thành '_')."""
+    safe = re.sub(r'[^A-Za-z0-9_]', '_', (code or "").strip().upper())
+    return f"/check_{safe}"
+
+def normalize_quick_code(raw_code: str) -> str:
+    """Khôi phục mã vận đơn gốc từ lệnh nhanh /check_... (VD: 842607609676_3900 -> 842607609676-3900)."""
+    clean = (raw_code or "").strip().upper()
+    if not clean:
+        return clean
+    # Khôi phục hậu tố -4 số cuối SĐT hoặc -001..-999 (J&T, LEX, GHN, BEST) hoặc -1..-99 (FUTA)
+    if re.match(r'^\d{12}_\d{4}$', clean):
+        return clean[:-5] + "-" + clean[-4:]
+    if re.match(r'^8\d{11}_\d{3}$', clean):
+        return clean[:-4] + "-" + clean[-3:]
+    if re.match(r'^(?:LEXVN\d{8,14}|LMP\d{8,14}[A-Z]{0,4}|VNMP[A-Z0-9]{8,14}|LZD[A-Z0-9]{8,14})_\d{4}$', clean):
+        return clean[:-5] + "-" + clean[-4:]
+    if re.match(r'^FX\d{9,15}_\d{1,3}$', clean):
+        parts = clean.rsplit("_", 1)
+        return f"{parts[0]}-{parts[1]}"
+    if re.match(r'^(?:848|648)\d{11}_\d{4}$', clean):
+        return clean[:-5] + "-" + clean[-4:]
+    if re.match(r'^(?:GHN|VNGH)[A-Z0-9]{6,14}_\d{4}$', clean):
+        return clean[:-5] + "-" + clean[-4:]
+    if re.match(r'^(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{6,10}_\d{4}$', clean):
+        return clean[:-5] + "-" + clean[-4:]
+    return clean
 
 DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -151,37 +213,75 @@ def parse_datetime_to_timestamp(dt_str: Any) -> int:
 def detect_carrier(code: str) -> str:
     """
     Tự động nhận diện hãng vận chuyển dựa trên định dạng mã vận đơn:
-    - SPX: SPXVN... hoặc SLS...
-    - VNPost/EMS: Chuẩn UPU 13 ký tự (2 chữ cái đầu, 9 số, 2 chữ cái đuôi e.g. EB123456789VN) hoặc đầu EMS, VNPOST
-    - GHTK: Bắt đầu bằng S... (e.g. S22784532) hoặc GHTK...
-    - ViettelPost: Bắt đầu bằng VT... hoặc dãy 10-12 số
+    - SPX: SPXVN..., SLS..., SPX...
+    - LEX: LEXVN..., LMP...VNA, VNMP..., LZD... (hỗ trợ kèm -4SốCuốiSĐT)
+    - FUTA: FX + 9-15 số (có thể kèm -1, -2) hoặc FM...
+    - VNPost/EMS: Chuẩn UPU 13 ký tự (2 chữ cái đầu, 9 số, 2 chữ cái đuôi) hoặc đầu EMS, VNPOST
+    - GHTK: S + 6-16 số, S.xxx hoặc GHTK...
+    - BEST (không hỗ trợ): 14 số đầu 848 / 648 (có thể kèm -4SốCuốiSĐT)
+    - J&T Express: 12 số kèm -4SốCuốiSĐT (VD: 842607609676-3900), kiện con 8...+11 số kèm -001..-999,
+      hoặc 12 số đầu 8 (nhắc bổ sung 4 số cuối SĐT)
+    - GHN (không hỗ trợ): GHN.../VNGH... hoặc 6-10 ký tự chữ+số kèm -4SốCuốiSĐT (VD: GRQ7NHUF-3690)
+    - ViettelPost (không hỗ trợ): VT..., VTP... hoặc dãy 10-12 số còn lại
     """
     clean = (code or "").strip().upper()
     if not clean:
         return "UNKNOWN"
-        
+
     # 1. SPX Express
     if clean.startswith("SPXVN") or clean.startswith("SLS") or (clean.startswith("SPX") and len(clean) >= 8):
         return "SPX"
-        
-    # 2. VNPost / EMS: Định dạng UPU S10 (2 chữ cái, 9 số, 2 chữ cái) hoặc tiền tố bưu điện
+
+    # 2. LEX / Lazada Express (hỗ trợ cả MãĐơn lẫn MãĐơn-4SốCuốiSĐT)
+    base_lex = re.sub(r'-\d{4}$', '', clean)
+    if (
+        re.match(r'^LEXVN\d{8,14}$', base_lex)
+        or re.match(r'^LMP\d{8,14}[A-Z]{0,4}$', base_lex)
+        or re.match(r'^VNMP[A-Z0-9]{8,14}$', base_lex)
+        or re.match(r'^LZD[A-Z0-9]{8,14}$', base_lex)
+    ):
+        return "LEX"
+
+    # 3. FUTA Express (Phương Trang)
+    if re.match(r'^FX\d{9,15}(?:-\d{1,3})?$', clean) or re.match(r'^FM[A-Z0-9]{8,20}$', clean):
+        return "FUTA"
+
+    # 4. VNPost / EMS: Định dạng UPU S10 (2 chữ cái, 9 số, 2 chữ cái) hoặc tiền tố bưu điện
     if re.match(r'^[A-Z]{2}\d{9}[A-Z]{2}$', clean):
         return "VNPOST"
     if (clean.startswith("EMS") or clean.startswith("VNPOST")) and len(clean) >= 8:
         return "VNPOST"
-        
-    # 3. GHTK: Bắt đầu bằng S theo sau là số (tối thiểu 6 chữ số), S.xxx hoặc GHTK
+
+    # 5. GHTK: Bắt đầu bằng S theo sau là số (tối thiểu 6 chữ số), S.xxx hoặc GHTK
     if clean.startswith("GHTK") and len(clean) >= 8:
         return "GHTK"
     if re.match(r'^S\d{6,16}$', clean) or (clean.startswith("S.") and len(clean) >= 6):
         return "GHTK"
-        
-    # 4. ViettelPost: Bắt đầu bằng VT / VTP kèm số hoặc dãy số 10-12 số
+
+    # 6. BEST Express (14 chữ số đầu 848 hoặc 648, có thể kèm -4SốCuốiSĐT)
+    if re.match(r'^(?:848|648)\d{11}(?:-\d{4})?$', clean):
+        return "BEST"
+
+    # 7. J&T Express VN
+    if re.match(r'^\d{12}-\d{4}$', clean):
+        return "JT"
+    if re.match(r'^8\d{11}-(?:00[1-9]|0[1-9]\d|[1-9]\d{2})$', clean):
+        return "JT"
+    if re.match(r'^8\d{11}$', clean):
+        return "JT"
+
+    # 8. GHN (Giao Hàng Nhanh)
+    if re.match(r'^(?:GHN|VNGH)[A-Z0-9]{6,14}(?:-\d{4})?$', clean):
+        return "GHN"
+    if re.match(r'^(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{6,10}-\d{4}$', clean):
+        return "GHN"
+
+    # 9. ViettelPost: Bắt đầu bằng VT / VTP kèm số hoặc dãy số 10-12 số còn lại
     if (clean.startswith("VT") or clean.startswith("VTP")) and len(clean) >= 7 and re.search(r'\d', clean):
         return "VTP"
     if re.match(r'^\d{10,12}$', clean):
         return "VTP"
-        
+
     return "UNKNOWN"
 
 def get_tracking_url(code: str, carrier: str = None) -> str:
@@ -191,29 +291,63 @@ def get_tracking_url(code: str, carrier: str = None) -> str:
     template = CARRIER_URL_TEMPLATES.get(c, CARRIER_URL_TEMPLATES["SPX"])
     return template.format(code=clean_code)
 
-def _http_get(url: str, headers: dict = None, timeout: int = 12) -> Optional[str]:
+def _http_get(url: str, headers: dict = None, timeout: int = 12, verify: bool = True) -> Optional[str]:
     """Helper gửi HTTP GET request với fallback giữa curl_cffi và urllib."""
     req_headers = {**DEFAULT_HEADERS, **(headers or {})}
     if HAS_CURL_CFFI:
         try:
             session = cffi_requests.Session(impersonate="chrome124")
-            resp = session.get(url, headers=req_headers, timeout=timeout)
+            resp = session.get(url, headers=req_headers, timeout=timeout, verify=verify)
             if resp.status_code == 200:
                 return resp.text
             logger.debug(f"HTTP GET {url} returned {resp.status_code}")
             return None
         except Exception as e:
             logger.debug(f"curl_cffi error on {url}: {e}, trying urllib")
-            
+
     try:
         import urllib.request
         req = urllib.request.Request(url, headers=req_headers)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        ctx = None if verify else ssl._create_unverified_context()
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             if resp.status == 200:
                 return resp.read().decode("utf-8", errors="ignore")
     except Exception as e:
         logger.error(f"HTTP GET error for {url}: {e}")
-        
+
+    return None
+
+def _http_post_json(url: str, payload: dict, headers: dict = None, timeout: int = 12, verify: bool = True) -> Optional[dict]:
+    """Helper gửi HTTP POST JSON request với fallback giữa curl_cffi và urllib."""
+    req_headers = {
+        **DEFAULT_HEADERS,
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/plain, */*",
+        **(headers or {})
+    }
+    if HAS_CURL_CFFI:
+        try:
+            session = cffi_requests.Session(impersonate="chrome124")
+            resp = session.post(url, json=payload, headers=req_headers, timeout=timeout, verify=verify)
+            if resp.status_code == 200:
+                return resp.json()
+            logger.debug(f"HTTP POST {url} returned {resp.status_code}")
+            return None
+        except Exception as e:
+            logger.debug(f"curl_cffi POST error on {url}: {e}, trying urllib")
+
+    try:
+        import urllib.request
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+        ctx = None if verify else ssl._create_unverified_context()
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            if resp.status == 200:
+                raw = resp.read().decode("utf-8", errors="ignore")
+                return json.loads(raw)
+    except Exception as e:
+        logger.error(f"HTTP POST JSON error for {url}: {e}")
+
     return None
 
 def _extract_val(d: dict, *keys, default: str = "") -> str:
@@ -613,17 +747,718 @@ def fetch_ghtk_tracking(code: str, label: str = "") -> Optional[Dict[str, Any]]:
     }
 
 # ==============================================================================
-# 3. VIETTELPOST (HIỆN KHÔNG HỖ TRỢ THEO YÊU CẦU)
+# 3. TRA CỨU LEX / LAZADA EXPRESS VN (lex.vn)
 # ==============================================================================
-def fetch_viettelpost_tracking(code: str, label: str = "") -> Dict[str, Any]:
-    """ViettelPost hiện không được hỗ trợ theo cấu hình hệ thống."""
+LEX_STATUS_VN = {
+    "package_created": "Kiện hàng đã được tạo",
+    "package_ready_to_be_shipped": "Sẵn sàng để lấy",
+    "domestic_about_to_pickup": "Shipper sắp đến lấy hàng",
+    "domestic_planned_for_pickup": "Đã lên lịch thu hồi - Tài xế đã được điều phối",
+    "domestic_pickup_sign_in_success": "Đã lấy hàng",
+    "domestic_pickup_sign_in_failure": "Lấy hàng không thành công",
+    "domestic_sc_sign_in_success": "Đơn hàng đã được lấy",
+    "domestic_ib_success_in_sort_center": "Hàng tới trung tâm phân loại",
+    "domestic_ib_failure_in_sort_center": "Gói hàng gặp sự cố tại trung tâm phân loại",
+    "domestic_ob_success_in_sort_center": "Rời khỏi trung tâm phân phối logistics",
+    "domestic_linehaul_packed": "Đã điều phối chuyến trung chuyển",
+    "domestic_pkg_outbound_attendance": "Hàng đang trung chuyển",
+    "domestic_handover_accepted": "Đã bàn giao đơn vị vận chuyển chặng cuối",
+    "domestic_package_stationed_in": "Hàng đã về Hub giao hàng",
+    "domestic_package_stationed_out": "Hàng đã rời Hub giao hàng",
+    "requesting_driver": "Đang phân bổ tài xế",
+    "driver_assigned": "Tài xế đã được phân bổ",
+    "need_review": "Phân công tài xế giao hàng mới",
+    "domestic_out_for_delivery": "Đang giao hàng",
+    "domestic_about_to_deliver": "Kiện hàng sắp đến",
+    "domestic_handover_to_cp": "Hàng sẵn sàng tại điểm nhận hàng",
+    "domestic_last_mile_customer_station_inbound": "Đã giao đến điểm lấy hàng",
+    "domestic_last_mile_customer_station_outbound_success": "Giao hàng thành công",
+    "domestic_delivered": "Giao hàng thành công",
+    "domestic_1st_attempt_failed": "Giao hàng thất bại lần 1",
+    "domestic_reattempts_failed": "Giao hàng thất bại lần 2",
+    "domestic_redelivery": "Chuẩn bị giao lại",
+    "domestic_delivery_failed": "Giao hàng thất bại",
+    "domestic_on_hold": "Hàng tạm dừng - Cần xử lý",
+    "domestic_last_mile_station_customer_failed_pickup": "Không thể lấy hàng tại điểm gửi hàng",
+    "domestic_cp_return_to_3pl": "Gói hàng không được khách nhận - Đã chuyển trả lại ĐVVC",
+    "domestic_with_hub_returned_from_station": "Kiện hàng đã được trả về hub từ trạm giao",
+    "domestic_return_with_last_mile_3pl": "Hàng hoàn từ đối tác chặng cuối",
+    "domestic_return_at_transit_hub": "Hàng hoàn về trung tâm phân loại",
+    "domestic_warehouse_returned": "Kiện hàng đã được trả về kho",
+    "domestic_back_to_shipper": "Đang hoàn hàng về nhà bán hàng",
+    "domestic_package_return_attempt_failed": "Hoàn hàng thất bại lần 1",
+    "domestic_package_return_failed_pickup_pending": "Yêu cầu nhận lại hàng - Đang lưu kho",
+    "domestic_package_return_failed": "Hoàn hàng thất bại - Chuẩn bị tiêu hủy",
+    "domestic_package_returned": "Hoàn hàng thành công về nhà bán hàng",
+    "package_cancelled": "Đã hủy đơn",
+    "package_intercepted": "Kiện hàng bị chặn lại",
+    "package_lost": "Mất bởi đối tác giao hàng",
+    "package_breached": "Sự cố thất lạc kiện hàng",
+    "package_damaged": "Kiện hàng bị hư hại",
+    "package_scrapped": "Kiện hàng bị tiêu hủy",
+    "hidden": "Thông tin đơn hàng không thể hiển thị"
+}
+
+LEX_REASON_VN = {
+    "recipient_not_reachable": "Không liên hệ được với khách hàng",
+    "recipient_not_at_delivery_return_location": "Khách hàng không có ở nhà",
+    "recipient_reschedule": "Khách hàng hẹn lại",
+    "recipient_reschedule_out_of_delivery_sla": "Khách hàng hẹn lại quá hạn giao hàng",
+    "recipient_reject_at_doorstep": "Khách hàng từ chối nhận",
+    "receipient_reject_at_collection_point": "Khách từ chối nhận",
+    "recipient_reject_due_to_wrong_package": "Khách hàng từ chối nhận vì sai sản phẩm",
+    "recipient_reject_due_to_damaged_package": "Từ chối nhận vì kiện hàng bể vỡ",
+    "recipient_have_insufficient_cash": "Khách hàng không đủ tiền mặt",
+    "recipient_invalid_address": "Sai địa chỉ",
+    "recipient_request_cancellation": "Khách hàng yêu cầu hủy",
+    "customer_request": "Khách yêu cầu hủy",
+    "seller_closed_unavailable": "Nhà bán hàng đóng cửa / không liên lạc được",
+    "seller_request_pickup_cancellation": "Nhà bán hàng yêu cầu hủy",
+    "package_not_ready": "Kiện hàng chưa sẵn sàng bàn giao",
+    "package_will_not_be_fulfilled": "Đơn hàng chưa được chuẩn bị",
+    "3pl_driver_overloaded": "Nhân viên giao hàng quá tải",
+    "3pl_accident": "Đơn vị vận chuyển gặp sự cố",
+    "3pl_breach_sla": "Không thể giao hàng đúng hẹn",
+    "road_closure_or_heavy_traffic": "Đường cấm / kẹt xe",
+    "force_majeure": "Sự cố bất khả kháng",
+    "outside_3pl_coverage": "Địa chỉ ngoài khu vực giao hàng",
+    "out_of_coverage": "Địa chỉ ngoài khu vực giao hàng",
+    "out_of_capacity": "Ngoài khả năng đơn vị vận chuyển",
+    "package_damaged": "Đơn hàng bị bể vỡ",
+    "lost_and_untraceable": "Thất lạc trong quá trình vận chuyển",
+    "overdue_collection": "Khách không đến lấy",
+    "station_not_open": "Điểm nhận hàng đã đóng cửa",
+    "system_error": "Lỗi hệ thống",
+    "others": "Lý do khác"
+}
+
+def _translate_lex_status(raw_status: str, reason_code: str = "") -> str:
+    """Dịch mã trạng thái LEX sang tiếng Việt chuẩn từ hệ thống lex.vn."""
+    key = (raw_status or "").strip().lower()
+    if key.startswith("lex@"):
+        key = key[4:]
+    if key.endswith("_title"):
+        key = key[:-6]
+    text = LEX_STATUS_VN.get(key) or (raw_status or "Đang vận chuyển").replace("_", " ").strip()
+
+    if reason_code:
+        rk = reason_code.strip().lower()
+        if rk.startswith("lex@"):
+            rk = rk[4:]
+        if rk.startswith("reason_code."):
+            rk = rk[len("reason_code."):]
+        reason_vn = LEX_REASON_VN.get(rk)
+        if reason_vn:
+            text = f"{text} ({reason_vn})"
+    return text
+
+def fetch_lex_tracking(code: str, label: str = "") -> Optional[Dict[str, Any]]:
+    """
+    Tra cứu vận đơn LEX / Lazada Express VN qua REST JSON API công khai của lex.vn.
+    Hỗ trợ cả định dạng `MãĐơn` (VD: LEXVN0123456789) lẫn `MãĐơn-4SốCuốiSĐT`.
+    """
     clean_code = (code or "").strip().upper()
+    if not clean_code:
+        return None
+
+    m_sec = re.match(r'^(.+?)-(\d{4})$', clean_code)
+    tracking_code = m_sec.group(1) if m_sec else clean_code
+    secret = m_sec.group(2) if m_sec else ""
+
+    payload = {"trackingNumber": tracking_code}
+    if secret:
+        payload["secret"] = secret
+
+    lex_hosts = ["https://lex.vn", "https://logistics.lazada.vn"]
+    resp_json = None
+    active_host = lex_hosts[0]
+    for host in lex_hosts:
+        headers = {
+            "Origin": host,
+            "Referer": f"{host}/tracking"
+        }
+        resp_json = _http_post_json(f"{host}/api/get_package_history", payload, headers=headers, timeout=12)
+        if resp_json is not None:
+            active_host = host
+            break
+
+    data_obj = (resp_json or {}).get("data") if isinstance(resp_json, dict) else None
+    timeline = (data_obj.get("timeline") or []) if isinstance(data_obj, dict) else []
+    top_status_key = (data_obj.get("status") or "") if isinstance(data_obj, dict) else ""
+
+    # Fallback sang search_packages nếu đơn vừa tạo hoặc bị ẩn (chưa có timeline)
+    if not data_obj or (not timeline and not top_status_key):
+        headers = {
+            "Origin": active_host,
+            "Referer": f"{active_host}/tracking"
+        }
+        search_json = _http_post_json(
+            f"{active_host}/api/search_packages",
+            {"trackingNumbers": [tracking_code]},
+            headers=headers,
+            timeout=10
+        )
+        search_list = (search_json or {}).get("data") if isinstance(search_json, dict) else None
+        if isinstance(search_list, list) and search_list:
+            matched = next(
+                (x for x in search_list if isinstance(x, dict) and str(x.get("trackingNumber", "")).upper() == tracking_code),
+                search_list[0] if isinstance(search_list[0], dict) else None
+            )
+            if matched:
+                top_status_key = matched.get("packageStatus") or matched.get("status") or ""
+        if not timeline and not top_status_key:
+            return None
+
+    history: List[Dict[str, Any]] = []
+    for item in timeline:
+        if not isinstance(item, dict):
+            continue
+        raw_st = _extract_val(item, "status", "statusCode", "title")
+        reason = _extract_val(item, "reasonCode", "reason")
+        loc = _extract_val(item, "location", "stationName", "hubName", "address")
+        dt_val = item.get("processTime") or item.get("timestamp") or item.get("time") or ""
+        ts = parse_datetime_to_timestamp(dt_val)
+        st_vn = _translate_lex_status(raw_st, reason)
+
+        history.append({
+            "status": st_vn,
+            "raw_status": raw_st,
+            "time": format_timestamp(ts) if ts else str(dt_val),
+            "timestamp": ts,
+            "location": loc,
+            "message": st_vn
+        })
+
+    history.sort(key=lambda x: x.get("timestamp") or 0)
+    latest_ev = history[-1] if history else {}
+
+    latest_raw_key = (latest_ev.get("raw_status") or top_status_key or "").strip().lower()
+    if latest_raw_key.startswith("lex@"):
+        latest_raw_key = latest_raw_key[4:]
+    if latest_raw_key.endswith("_title"):
+        latest_raw_key = latest_raw_key[:-6]
+
+    latest_status = latest_ev.get("status") or _translate_lex_status(top_status_key)
+    latest_time = latest_ev.get("timestamp") or int(time.time())
+    latest_loc = latest_ev.get("location") or ""
+
+    is_delivered = latest_raw_key in (
+        "domestic_delivered",
+        "domestic_last_mile_customer_station_outbound_success",
+        "delivered"
+    ) or (
+        "giao hàng thành công" in latest_status.lower()
+        and "điểm lấy hàng" not in latest_status.lower()
+    )
+    is_cancelled = latest_raw_key in (
+        "package_cancelled",
+        "domestic_package_returned",
+        "package_lost",
+        "package_breached",
+        "package_scrapped",
+        "package_intercepted"
+    ) or any(w in latest_status.lower() for w in ["đã hủy", "hoàn hàng thành công", "tiêu hủy", "thất lạc"])
+    is_completed = is_delivered or is_cancelled
+
+    edd = None
+    if not is_completed:
+        if latest_raw_key in ("domestic_out_for_delivery", "domestic_about_to_deliver", "driver_assigned"):
+            edd = "Hôm nay"
+        elif history:
+            first_ts = history[0].get("timestamp") or 0
+            if first_ts:
+                edd_dt = datetime.fromtimestamp(first_ts + 3 * 86400, tz=VN_TZ)
+                edd = f"~{edd_dt.strftime('%d/%m')}"
+
     return {
-        "carrier": "VTP",
-        "carrier_name": CARRIER_NAMES["VTP"],
+        "carrier": "LEX",
+        "carrier_name": CARRIER_NAMES["LEX"],
         "tracking_number": clean_code,
         "label": label or "",
-        "latest_status": "Đơn hàng của vtpost không hỗ trợ",
+        "latest_status": latest_status,
+        "timestamp": latest_time,
+        "location": latest_loc,
+        "estimated_delivery": edd,
+        "is_delivered": is_delivered,
+        "is_completed": is_completed,
+        "is_cancelled": is_cancelled,
+        "history": history,
+        "tracking_url": ""
+    }
+
+# ==============================================================================
+# 4. TRA CỨU FUTA EXPRESS — PHƯƠNG TRANG (futaexpress.vn)
+# ==============================================================================
+def _parse_futa_timestamp(dt_str: Any) -> int:
+    """
+    FUTA Express trả ISO string kèm hậu tố 'Z' nhưng thực chất là giờ địa phương Việt Nam (UTC+7).
+    Hàm bỏ hậu tố 'Z' để tránh bị lệch +7 giờ khi hiển thị.
+    """
+    if not dt_str:
+        return 0
+    if isinstance(dt_str, (int, float)):
+        return parse_datetime_to_timestamp(dt_str)
+    s = str(dt_str).strip()
+    if not s or s.startswith("0001-01-01"):
+        return 0
+    if s.endswith("Z"):
+        s = s[:-1]
+    # Cắt mili-giây về chuẩn ISO Python
+    s = re.sub(r'\.\d+$', '', s)
+    return parse_datetime_to_timestamp(s)
+
+def fetch_futa_tracking(code: str, label: str = "") -> Optional[Dict[str, Any]]:
+    """
+    Tra cứu vận đơn FUTA Express (Phương Trang) qua API công khai miễn phí 100%:
+    - Mã FX... (bưu cục): GET https://api.futaexpress.vn/bo-operation/f1/full-bill-by-code-public/{base_code}
+    - Mã FM... (FirstMile): GET https://api.futaexpress.vn/firstmile/order/GetOrderPublic/{code}
+    """
+    clean_code = (code or "").strip().upper()
+    if not clean_code:
+        return None
+
+    headers = {"Accept": "application/json"}
+
+    # 1. Xử lý mã FirstMile FM...
+    if clean_code.startswith("FM"):
+        url_fm = f"https://api.futaexpress.vn/firstmile/order/GetOrderPublic/{clean_code}"
+        raw_fm = _http_get(url_fm, headers=headers, timeout=12)
+        if not raw_fm:
+            return None
+        try:
+            fm_json = json.loads(raw_fm)
+        except Exception:
+            return None
+        fm_data = fm_json.get("data") if isinstance(fm_json, dict) else None
+        if not isinstance(fm_data, dict) or not fm_data:
+            return None
+        st = _extract_val(fm_data, "status_name", "status_bill", "status", default="Đang xử lý")
+        dt_val = fm_data.get("updated_at") or fm_data.get("created_at") or ""
+        ts = _parse_futa_timestamp(dt_val) or int(time.time())
+        loc = _extract_val(fm_data, "to_department_name", "from_department_name", "to_address_full")
+        st_lower = st.lower()
+        is_del = ("đã giao" in st_lower or "hoàn thành" in st_lower) and "chưa" not in st_lower
+        is_can = any(w in st_lower for w in ["đã hủy", "hủy đơn", "hoàn trả"])
+        return {
+            "carrier": "FUTA",
+            "carrier_name": CARRIER_NAMES["FUTA"],
+            "tracking_number": clean_code,
+            "label": label or "",
+            "latest_status": st,
+            "timestamp": ts,
+            "location": loc,
+            "estimated_delivery": None,
+            "is_delivered": is_del,
+            "is_completed": is_del or is_can,
+            "is_cancelled": is_can,
+            "history": [{
+                "status": st,
+                "time": format_timestamp(ts),
+                "timestamp": ts,
+                "location": loc,
+                "message": st
+            }],
+            "tracking_url": ""
+        }
+
+    # 2. Xử lý mã chuẩn FX... (cắt hậu tố kiện con -1, -2 nếu có)
+    base_code = re.sub(r'-\d+$', '', clean_code)
+    url = f"https://api.futaexpress.vn/bo-operation/f1/full-bill-by-code-public/{base_code}"
+    raw_text = _http_get(url, headers=headers, timeout=12)
+    if not raw_text:
+        return None
+
+    try:
+        resp_json = json.loads(raw_text)
+    except Exception as e:
+        logger.error(f"Lỗi parse JSON FUTA {base_code}: {e}")
+        return None
+
+    data = resp_json.get("data") if isinstance(resp_json, dict) else None
+    if not isinstance(data, dict):
+        return None
+
+    bill_id = data.get("bill_id") or 0
+    barcode = (data.get("barcode") or "").strip().upper()
+    if not bill_id and not barcode:
+        return None
+
+    from_dept = (data.get("from_department_name") or "").strip()
+    to_dept = (data.get("to_department_name") or "").strip()
+    to_addr = (data.get("to_address_full") or "").strip(" ,")
+    status_bill = (data.get("status_bill") or "").strip()
+    trackings = data.get("trackings") or data.get("packages") or []
+    pkg_total = data.get("package_total") or len(trackings) or 1
+
+    # Tổng hợp mốc lịch sử (khử trùng lặp khi đơn gồm nhiều kiện)
+    create_ts = _parse_futa_timestamp(data.get("isprg_created_date"))
+    go_ts = 0
+    arrival_ts = 0
+    receive_ts = 0
+    current_dept = ""
+
+    for tr in trackings:
+        if not isinstance(tr, dict):
+            continue
+        ct = _parse_futa_timestamp(tr.get("create_time") or tr.get("isprg_created_date"))
+        gt = _parse_futa_timestamp(tr.get("go_time"))
+        at = _parse_futa_timestamp(tr.get("arrival_time"))
+        rt = _parse_futa_timestamp(tr.get("receive_time"))
+        if ct and (not create_ts or ct < create_ts):
+            create_ts = ct
+        if gt and gt > go_ts:
+            go_ts = gt
+        if at and at > arrival_ts:
+            arrival_ts = at
+        if rt and rt > receive_ts:
+            receive_ts = rt
+        dep = (tr.get("department_current_name") or "").strip()
+        if dep:
+            current_dept = dep
+
+    history: List[Dict[str, Any]] = []
+    pkg_suffix = f" ({pkg_total} kiện)" if pkg_total and pkg_total > 1 else ""
+
+    if create_ts:
+        history.append({
+            "status": f"Đã tiếp nhận đơn hàng tại bưu cục gửi{pkg_suffix}",
+            "time": format_timestamp(create_ts),
+            "timestamp": create_ts,
+            "location": from_dept,
+            "message": ""
+        })
+    if go_ts:
+        route_loc = f"{from_dept} → {to_dept}" if (from_dept and to_dept) else (from_dept or to_dept)
+        history.append({
+            "status": "Đơn hàng đã xuất bưu cục gửi, đang vận chuyển",
+            "time": format_timestamp(go_ts),
+            "timestamp": go_ts,
+            "location": route_loc,
+            "message": ""
+        })
+    if arrival_ts:
+        history.append({
+            "status": "Đơn hàng đã đến bưu cục đích",
+            "time": format_timestamp(arrival_ts),
+            "timestamp": arrival_ts,
+            "location": to_dept or current_dept,
+            "message": ""
+        })
+    if receive_ts:
+        history.append({
+            "status": status_bill or "Đã giao hàng thành công",
+            "time": format_timestamp(receive_ts),
+            "timestamp": receive_ts,
+            "location": to_dept or to_addr,
+            "message": ""
+        })
+
+    history.sort(key=lambda x: x.get("timestamp") or 0)
+    latest_ev = history[-1] if history else {}
+
+    latest_status = status_bill or latest_ev.get("status") or current_dept or "Đang vận chuyển"
+    latest_time = latest_ev.get("timestamp") or int(time.time())
+    latest_loc = latest_ev.get("location") or to_dept or from_dept
+
+    status_lower = latest_status.lower()
+    is_delivered = bool(receive_ts) or (
+        ("đã giao" in status_lower or "hoàn thành" in status_lower or "đã nhận" in status_lower)
+        and "chưa" not in status_lower
+        and "đang giao" not in status_lower
+    )
+    is_cancelled = any(w in status_lower for w in ["đã hủy", "hủy đơn", "hoàn trả", "trả hàng"])
+    is_completed = is_delivered or is_cancelled
+
+    edd = None
+    if not is_completed:
+        if arrival_ts:
+            edd = "Hôm nay"
+        elif create_ts:
+            edd_dt = datetime.fromtimestamp(create_ts + 2 * 86400, tz=VN_TZ)
+            edd = f"~{edd_dt.strftime('%d/%m')}"
+
+    return {
+        "carrier": "FUTA",
+        "carrier_name": CARRIER_NAMES["FUTA"],
+        "tracking_number": barcode or base_code,
+        "label": label or "",
+        "latest_status": latest_status,
+        "timestamp": latest_time,
+        "location": latest_loc,
+        "estimated_delivery": edd,
+        "is_delivered": is_delivered,
+        "is_completed": is_completed,
+        "is_cancelled": is_cancelled,
+        "history": history,
+        "tracking_url": ""
+    }
+
+# ==============================================================================
+# 5. TRA CỨU J&T EXPRESS VN (jtexpress.vn - SSR HTML, KHÔNG CAPTCHA)
+# ==============================================================================
+def _clean_html_text(raw: str) -> str:
+    """Loại bỏ thẻ HTML và chuẩn hóa khoảng trắng."""
+    if not raw:
+        return ""
+    txt = re.sub(r'<br\s*/?>', ' ', raw, flags=re.IGNORECASE)
+    txt = re.sub(r'<[^>]+>', ' ', txt)
+    txt = html.unescape(txt)
+    txt = re.sub(r'\s+', ' ', txt).strip()
+    return txt
+
+def _parse_jt_tracking_html(html_text: str) -> Tuple[List[Dict[str, Any]], bool, bool]:
+    """
+    Phân tích HTML trả về từ jtexpress.vn/vi/tracking.
+    Trả về tuple: (history_list, is_phone_error, is_empty).
+    """
+    if not html_text:
+        return [], False, True
+
+    # 1. Kiểm tra lỗi sai 4 số cuối SĐT (<input type="hidden" id="error" value="...">)
+    m_err = re.search(r'<input[^>]+id=["\']error["\'][^>]*value=["\']([^"\']*)["\']', html_text, flags=re.IGNORECASE)
+    if not m_err:
+        m_err = re.search(r'<input[^>]+value=["\']([^"\']*)["\'][^>]*id=["\']error["\']', html_text, flags=re.IGNORECASE)
+    if m_err and m_err.group(1).strip():
+        return [], True, False
+
+    # 2. Cắt khối <div class="result-tracking ..."> ... trước <div class="result-office
+    m_start = re.search(r'<div[^>]+class=["\'][^"\']*result-tracking[^"\']*["\'][^>]*>', html_text, flags=re.IGNORECASE)
+    if not m_start:
+        return [], False, True
+
+    block = html_text[m_start.end():]
+    m_end = re.search(r'<div[^>]+class=["\'][^"\']*result-office[^"\']*["\']', block, flags=re.IGNORECASE)
+    if m_end:
+        block = block[:m_end.start()]
+
+    # Kiểm tra trạng thái không tìm thấy vận đơn
+    has_items = bool(re.search(r'result-vandon-item|result_vandon', block, flags=re.IGNORECASE))
+    if "empty-vandon" in block and not has_items:
+        return [], False, True
+
+    # 3. Tách các mốc hành trình từ .result-vandon-item (hoặc fallback theo pattern ngày giờ)
+    raw_items: List[str] = []
+    item_splits = re.split(r'(?=<div[^>]+class=["\'][^"\']*result-vandon-item[^"\']*["\'])', block, flags=re.IGNORECASE)
+    if len(item_splits) > 1:
+        raw_items = [seg for seg in item_splits[1:] if seg.strip()]
+    else:
+        # Fallback: tách theo các block <li> hoặc <div> chứa ngày/giờ
+        raw_items = [seg for seg in re.split(r'</(?:li|tr|div)>', block, flags=re.IGNORECASE) if seg.strip()]
+
+    # Các mẫu ngày giờ J&T thường dùng
+    dt_patterns = [
+        re.compile(r'(\d{4}[-/]\d{2}[-/]\d{2})\s+(\d{2}:\d{2}(?::\d{2})?)'),
+        re.compile(r'(\d{2}[-/]\d{2}[-/]\d{4})\s+(\d{2}:\d{2}(?::\d{2})?)'),
+        re.compile(r'(\d{2}:\d{2}(?::\d{2})?)\s+(\d{2}[-/]\d{2}[-/]\d{4})'),
+        re.compile(r'(\d{2}:\d{2}(?::\d{2})?)\s+(\d{4}[-/]\d{2}[-/]\d{2})'),
+    ]
+
+    history: List[Dict[str, Any]] = []
+    seen = set()
+
+    for seg in raw_items:
+        txt = _clean_html_text(seg)
+        if not txt or len(txt) < 8:
+            continue
+        if "không tìm thấy dữ liệu" in txt.lower():
+            continue
+
+        dt_str = ""
+        matched_span = None
+        for idx_p, pat in enumerate(dt_patterns):
+            m_dt = pat.search(txt)
+            if m_dt:
+                g1, g2 = m_dt.group(1), m_dt.group(2)
+                if idx_p in (2, 3):
+                    # Đảo lại thành DATE TIME
+                    dt_str = f"{g2} {g1}"
+                else:
+                    dt_str = f"{g1} {g2}"
+                matched_span = m_dt.span()
+                break
+
+        if not dt_str:
+            # Trường hợp date và time tách rời ở 2 vị trí trong cùng 1 item
+            m_d = re.search(r'(\d{4}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]\d{4})', txt)
+            m_t = re.search(r'(\d{2}:\d{2}(?::\d{2})?)', txt)
+            if m_d and m_t:
+                dt_str = f"{m_d.group(1)} {m_t.group(1)}"
+
+        if not dt_str:
+            continue
+
+        ts = parse_datetime_to_timestamp(dt_str)
+        desc = txt
+        if matched_span:
+            desc = (txt[:matched_span[0]] + " " + txt[matched_span[1]:]).strip()
+        else:
+            desc = re.sub(r'\d{4}[-/]\d{2}[-/]\d{2}|\d{2}[-/]\d{2}[-/]\d{4}|\d{2}:\d{2}(?::\d{2})?', '', desc)
+        desc = re.sub(r'^[\s\-|:•·]+|[\s\-|:•·]+$', '', desc).strip()
+        if not desc:
+            desc = "Đang xử lý tại J&T Express"
+
+        # Trích xuất địa điểm nếu có dạng [Kho/Bưu cục] hoặc "tại ..."
+        loc = ""
+        m_br = re.search(r'\[([^\]]+)\]', desc)
+        if m_br:
+            loc = m_br.group(1).strip()
+        else:
+            m_loc = re.search(r'(?:tại|đến|về|ở)\s+(?:bưu cục|kho|trung tâm|trạm)?\s*([^.,;\n]{3,60})', desc, flags=re.IGNORECASE)
+            if m_loc:
+                loc = m_loc.group(1).strip()
+
+        dedup_key = (ts, desc)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        history.append({
+            "status": desc,
+            "time": format_timestamp(ts) if ts else dt_str,
+            "timestamp": ts,
+            "location": loc,
+            "message": desc
+        })
+
+    history.sort(key=lambda x: x.get("timestamp") or 0)
+    return history, False, (len(history) == 0)
+
+def fetch_jt_tracking(code: str, label: str = "") -> Optional[Dict[str, Any]]:
+    """
+    Tra cứu vận đơn J&T Express VN qua cổng SSR công khai jtexpress.vn (không có Captcha).
+    Định dạng hỗ trợ:
+    - `MãĐơn-4SốCuốiSĐT` (VD: 842607609676-3900)
+    - Kiện con: `MãĐơn-001`..`-999` (không cần SĐT)
+    - Nếu chỉ nhập 12 số đầu 8 (thiếu `-4SốCuốiSĐT`): trả cờ `needs_phone=True` để bot nhắc nhập.
+    """
+    clean_code = (code or "").strip().upper()
+    if not clean_code:
+        return None
+
+    m_phone = re.match(r'^(\d{12})-(\d{4})$', clean_code)
+    m_child = re.match(r'^(8\d{11}-(?:00[1-9]|0[1-9]\d|[1-9]\d{2}))$', clean_code)
+
+    if m_phone:
+        billcode, cellphone = m_phone.group(1), m_phone.group(2)
+    elif m_child:
+        billcode, cellphone = m_child.group(1), ""
+    elif re.match(r'^8\d{11}$', clean_code):
+        return {
+            "carrier": "JT",
+            "carrier_name": CARRIER_NAMES["JT"],
+            "tracking_number": clean_code,
+            "label": label or "",
+            "latest_status": "Thiếu 4 số cuối SĐT người nhận/gửi",
+            "timestamp": int(time.time()),
+            "location": "",
+            "estimated_delivery": None,
+            "is_delivered": False,
+            "is_completed": False,
+            "is_cancelled": False,
+            "history": [],
+            "tracking_url": "",
+            "needs_phone": True
+        }
+    else:
+        return None
+
+    if cellphone:
+        url = f"https://jtexpress.vn/vi/tracking?type=track&billcode={billcode}&cellphone={cellphone}"
+    else:
+        url = f"https://jtexpress.vn/vi/tracking?type=track&billcode={billcode}"
+
+    # Server jtexpress.vn thiếu chứng chỉ trung gian Sectigo -> cần verify=False trên Linux/OpenSSL
+    headers = {
+        "Referer": "https://jtexpress.vn/vi/tracking",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8"
+    }
+    html_text = _http_get(url, headers=headers, timeout=15, verify=False)
+    if not html_text:
+        return None
+
+    history, is_phone_error, is_empty = _parse_jt_tracking_html(html_text)
+    if is_phone_error:
+        return {
+            "carrier": "JT",
+            "carrier_name": CARRIER_NAMES["JT"],
+            "tracking_number": clean_code,
+            "label": label or "",
+            "latest_status": "Sai 4 số cuối số điện thoại",
+            "timestamp": int(time.time()),
+            "location": "",
+            "estimated_delivery": None,
+            "is_delivered": False,
+            "is_completed": False,
+            "is_cancelled": False,
+            "history": [],
+            "tracking_url": "",
+            "phone_error": True
+        }
+
+    if is_empty or not history:
+        return None
+
+    latest_ev = history[-1]
+    latest_status = latest_ev.get("status") or "Đang vận chuyển"
+    latest_time = latest_ev.get("timestamp") or int(time.time())
+    latest_loc = latest_ev.get("location") or ""
+
+    status_lower = latest_status.lower()
+    is_delivering = any(w in status_lower for w in ["đang giao", "đang phát", "delivering", "out for delivery"])
+    is_delivered = (
+        any(w in status_lower for w in [
+            "ký nhận", "giao hàng thành công", "giao thành công", "đã giao hàng", "đã giao", "signed", "delivered"
+        ])
+        and not is_delivering
+        and "không thành công" not in status_lower
+        and "thất bại" not in status_lower
+        and "chưa" not in status_lower
+    )
+    is_cancelled = any(w in status_lower for w in [
+        "đã hủy", "hủy đơn", "chuyển hoàn thành công", "trả hàng thành công", "đã hoàn"
+    ])
+    is_completed = is_delivered or is_cancelled
+
+    edd = None
+    if not is_completed:
+        if is_delivering:
+            edd = "Hôm nay"
+        elif history:
+            first_ts = history[0].get("timestamp") or 0
+            if first_ts:
+                edd_dt = datetime.fromtimestamp(first_ts + 3 * 86400, tz=VN_TZ)
+                edd = f"~{edd_dt.strftime('%d/%m')}"
+
+    return {
+        "carrier": "JT",
+        "carrier_name": CARRIER_NAMES["JT"],
+        "tracking_number": clean_code,
+        "label": label or "",
+        "latest_status": latest_status,
+        "timestamp": latest_time,
+        "location": latest_loc,
+        "estimated_delivery": edd,
+        "is_delivered": is_delivered,
+        "is_completed": is_completed,
+        "is_cancelled": is_cancelled,
+        "history": history,
+        "tracking_url": ""
+    }
+
+# ==============================================================================
+# 6. CÁC HÃNG CHƯA HỖ TRỢ TỰ ĐỘNG (VIETTELPOST, GHN, BEST EXPRESS)
+# ==============================================================================
+def fetch_unsupported_tracking(code: str, carrier: str = "VTP", label: str = "") -> Dict[str, Any]:
+    """Trả về kết quả chuẩn cho các hãng không hỗ trợ tự động (VTP, GHN, BEST)."""
+    clean_code = (code or "").strip().upper()
+    c = (carrier or "VTP").upper()
+    return {
+        "carrier": c,
+        "carrier_name": CARRIER_NAMES.get(c, c),
+        "tracking_number": clean_code,
+        "label": label or "",
+        "latest_status": UNSUPPORTED_SHORT_MESSAGES.get(c, f"Đơn hàng của {c} không hỗ trợ"),
         "timestamp": int(time.time()),
         "location": "",
         "estimated_delivery": None,
@@ -636,8 +1471,12 @@ def fetch_viettelpost_tracking(code: str, label: str = "") -> Dict[str, Any]:
         "unsupported": True
     }
 
+def fetch_viettelpost_tracking(code: str, label: str = "") -> Dict[str, Any]:
+    """ViettelPost hiện không được hỗ trợ theo cấu hình hệ thống."""
+    return fetch_unsupported_tracking(code, carrier="VTP", label=label)
+
 # ==============================================================================
-# 4. TRA CỨU SPX EXPRESS (WRAPPER)
+# 7. TRA CỨU SPX EXPRESS (WRAPPER)
 # ==============================================================================
 def fetch_spx_unified(code: str, label: str = "") -> Optional[Dict[str, Any]]:
     """Tra cứu bưu gửi SPX và chuẩn hóa sang cấu trúc chung."""
@@ -699,7 +1538,7 @@ def fetch_spx_unified(code: str, label: str = "") -> Optional[Dict[str, Any]]:
     }
 
 # ==============================================================================
-# 5. HÀM CHUẨN HÓA TRUY VẤN TỔNG HỢP (UNIFIED ROUTER)
+# 8. HÀM CHUẨN HÓA TRUY VẤN TỔNG HỢP (UNIFIED ROUTER)
 # ==============================================================================
 def fetch_tracking_unified(code: str, label: str = "", carrier: str = None) -> Optional[Dict[str, Any]]:
     """
@@ -718,53 +1557,51 @@ def fetch_tracking_unified(code: str, label: str = "", carrier: str = None) -> O
         return fetch_vnpost_tracking(clean_code, label)
     elif actual_carrier == "GHTK":
         return fetch_ghtk_tracking(clean_code, label)
-    elif actual_carrier == "VTP":
-        return fetch_viettelpost_tracking(clean_code, label)
+    elif actual_carrier == "LEX":
+        return fetch_lex_tracking(clean_code, label)
+    elif actual_carrier == "FUTA":
+        return fetch_futa_tracking(clean_code, label)
+    elif actual_carrier == "JT":
+        return fetch_jt_tracking(clean_code, label)
+    elif actual_carrier in UNSUPPORTED_CARRIERS:
+        return fetch_unsupported_tracking(clean_code, carrier=actual_carrier, label=label)
     else:
-        # Nếu chưa rõ hãng, thử lần lượt SPX -> VNPOST -> GHTK -> VTP fallback
-        res = fetch_spx_unified(clean_code, label)
-        if res:
-            return res
-        res = fetch_vnpost_tracking(clean_code, label)
-        if res:
-            return res
-        res = fetch_ghtk_tracking(clean_code, label)
-        if res:
-            return res
-        return fetch_viettelpost_tracking(clean_code, label)
+        # Nếu chưa rõ hãng, thử lần lượt các hãng miễn phí
+        for fn in (fetch_spx_unified, fetch_lex_tracking, fetch_futa_tracking, fetch_vnpost_tracking, fetch_ghtk_tracking):
+            res = fn(clean_code, label)
+            if res:
+                return res
+        return None
 
 # ==============================================================================
-# 6. CÁC HÀM FORMAT TIN NHẮN ĐỒNG BỘ
+# 9. CÁC HÀM FORMAT TIN NHẮN ĐỒNG BỘ (KHÔNG CHỨA LINK WEB NGOÀI)
 # ==============================================================================
 def format_carrier_card(data: dict) -> str:
     """
-    Định dạng thẻ thông tin (Card) cho thông báo cập nhật mới hoặc tra cứu đơn hàng:
-    🔔 SPX Express: ...
-    ━━━━━━━━━━━━━━━━━━━━━━
-    📦 Mã đơn: SPXVN... (Ghi chú)
-    🏢 Đơn vị: SPX Express
-    📌 Trạng thái: ...
-    🕒 Cập nhật: ...
-    📅 Dự kiến: ... (nếu có)
-    📍 Vị trí: ... (nếu có)
-    🌐 Link tra cứu: ...
+    Định dạng thẻ thông tin (Card) cho thông báo cập nhật mới hoặc tra cứu đơn hàng.
+    Không chứa bất kỳ đường link web bên ngoài nào.
     """
     carrier = data.get("carrier", "SPX")
     code = data.get("tracking_number", "")
     
-    if carrier == "VTP" or data.get("unsupported"):
-        return f"❌ <b>Đơn hàng của vtpost không hỗ trợ.</b>\n📦 Mã đơn: <code>{html.escape(code)}</code>"
+    if carrier in UNSUPPORTED_CARRIERS or data.get("unsupported"):
+        return get_unsupported_message(carrier, code)
+
+    if data.get("phone_error"):
+        return (
+            f"❌ <b>Sai 4 số cuối số điện thoại cho đơn {html.escape(CARRIER_NAMES.get(carrier, carrier))}.</b>\n"
+            f"📦 Mã đơn: <code>{html.escape(code)}</code>\n"
+            f"👉 Vui lòng kiểm tra lại 4 số cuối SĐT người gửi/nhận và gửi lại dạng <code>MãĐơn-4SốCuối</code>."
+        )
 
     carrier_name = data.get("carrier_name") or CARRIER_NAMES.get(carrier, "Vận chuyển")
     icon = CARRIER_ICONS.get(carrier, "📦")
-    code = data.get("tracking_number", "")
     label = (data.get("label") or "").strip()
     latest_status = data.get("latest_status", "Đang cập nhật")
     ts = data.get("timestamp", 0)
     time_str = format_timestamp(ts) if ts else "Đang cập nhật"
     loc = data.get("location", "")
     edd = data.get("estimated_delivery") or ""
-    url = data.get("tracking_url") or get_tracking_url(code, carrier)
     is_fallback = data.get("is_fallback", False)
     is_delivered = data.get("is_delivered", False)
     
@@ -795,12 +1632,16 @@ def format_carrier_journey(data: dict) -> str:
     carrier = data.get("carrier", "SPX")
     code = data.get("tracking_number", "")
     
-    if carrier == "VTP" or data.get("unsupported"):
-        return f"❌ <b>Đơn hàng của vtpost không hỗ trợ.</b>\n📦 Mã đơn: <code>{html.escape(code)}</code>"
+    if carrier in UNSUPPORTED_CARRIERS or data.get("unsupported"):
+        return get_unsupported_message(carrier, code)
+
+    if data.get("phone_error"):
+        return (
+            f"❌ <b>Sai 4 số cuối số điện thoại cho đơn {html.escape(CARRIER_NAMES.get(carrier, carrier))}.</b>\n"
+            f"📦 Mã đơn: <code>{html.escape(code)}</code>"
+        )
 
     carrier_name = data.get("carrier_name") or CARRIER_NAMES.get(carrier, "Vận chuyển")
-    icon = CARRIER_ICONS.get(carrier, "📦")
-    code = data.get("tracking_number", "")
     label = (data.get("label") or "").strip()
     latest_status = data.get("latest_status", "Đang cập nhật")
     ts = data.get("timestamp", 0)
@@ -831,7 +1672,6 @@ def format_carrier_journey(data: dict) -> str:
             t_str = ev.get("time") or format_timestamp(ev.get("timestamp", 0))
             st = ev.get("status", "")
             loc = ev.get("location", "")
-            msg = ev.get("message", "")
             
             ev_text = f"<b>{idx}.</b> 🕒 <code>{t_str}</code>\n   🔹 <b>{html.escape(st)}</b>"
             if loc and loc.lower() not in st.lower():
@@ -863,6 +1703,7 @@ def format_carrier_list_item(item: Any, idx: int = 1) -> str:
     edd = d.get("estimated_delivery") or ""
     
     code_esc = html.escape(code)
+    check_cmd = format_check_command(code)
     label_part = f" (<i>{html.escape(label)}</i>)" if label and label.lower() not in ("none", "") else ""
     edd_badge = f" <b>[Dự kiến: {html.escape(edd)}]</b>" if edd else ""
     
@@ -870,5 +1711,5 @@ def format_carrier_list_item(item: Any, idx: int = 1) -> str:
         f"<b>{idx}.</b> <code>{code_esc}</code>{edd_badge}{label_part}\n"
         f"   {icon} {carrier_name} | 📌 <b>{html.escape(status)}</b>\n"
         f"   🕒 {t_str}\n"
-        f"   👉 Xem hành trình: /check_{code_esc}"
+        f"   👉 Xem hành trình: {check_cmd}"
     )

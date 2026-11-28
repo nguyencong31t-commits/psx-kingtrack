@@ -46,6 +46,11 @@ from carrier_service import (
     format_carrier_list_item,
     CARRIER_NAMES,
     CARRIER_ICONS,
+    UNSUPPORTED_CARRIERS,
+    UNSUPPORTED_SHORT_MESSAGES,
+    get_unsupported_message,
+    format_check_command,
+    normalize_quick_code,
     format_timestamp,
     translate_spx_status,
     get_tracking_url
@@ -63,9 +68,27 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Regex phát hiện mã vận đơn đa hãng (SPX, VNPost/EMS, GHTK, ViettelPost)
+# Regex phát hiện mã vận đơn đa hãng (ưu tiên các mẫu có hậu tố -4SốCuốiSĐT trước mẫu ngắn)
 MULTI_CARRIER_REGEX = re.compile(
-    r'(SPXVN[A-Za-z0-9]+|SLS[A-Za-z0-9]+|[A-Za-z]{2}\d{9}[A-Za-z]{2}|(?:EMS|VNPOST)[A-Za-z0-9]+|S\d{6,16}|S\.[A-Za-z0-9\.]+|GHTK[A-Za-z0-9]+|VT[A-Za-z0-9]+|VTP[A-Za-z0-9]+|\b\d{10,12}\b)',
+    r'('
+    r'SPXVN[A-Za-z0-9]+'
+    r'|SLS[A-Za-z0-9]+'
+    r'|(?:LEXVN\d{8,14}|LMP\d{8,14}[A-Za-z]{0,4}|VNMP[A-Za-z0-9]{8,14}|LZD[A-Za-z0-9]{8,14})(?:-\d{4})?'
+    r'|FX\d{9,15}(?:-\d{1,3})?'
+    r'|FM[A-Za-z0-9]{8,20}'
+    r'|\b[A-Za-z]{2}\d{9}[A-Za-z]{2}\b'
+    r'|(?:EMS|VNPOST)[A-Za-z0-9]+'
+    r'|GHTK[A-Za-z0-9]+'
+    r'|\bS\d{6,16}\b'
+    r'|\bS\.[A-Za-z0-9\.]+'
+    r'|\b(?:848|648)\d{11}(?:-\d{4})?\b'
+    r'|\b\d{12}-\d{4}\b'
+    r'|\b8\d{11}-\d{3}\b'
+    r'|\b(?:GHN|VNGH)[A-Za-z0-9]{6,14}(?:-\d{4})?\b'
+    r'|\b(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{6,10}-\d{4}\b'
+    r'|\b(?:VT|VTP)[A-Za-z0-9]+'
+    r'|\b\d{10,12}\b'
+    r')',
     re.IGNORECASE
 )
 
@@ -95,7 +118,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
     <div class="card">
         <div class="badge">SYSTEM ONLINE</div>
         <h2>Multi-Carrier Telegram Tracking Bot</h2>
-        <p style="color: #94a3b8;">Bot is actively running and polling orders (SPX, VNPost, GHTK).</p>
+        <p style="color: #94a3b8;">Bot is actively running and polling orders (SPX, VNPost/EMS, GHTK, LEX, J&T, FUTA).</p>
     </div>
 </body>
 </html>"""
@@ -117,14 +140,18 @@ def start_health_check_server():
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Lệnh /start."""
     welcome_text = (
-        "🚚 <b>XIN CHÀO! ĐÂY LÀ BOT THEO DÕI ĐƠN HÀNG ĐA HÃNG</b>\n\n"
-        "✨ <b>Hỗ trợ tra cứu & tự động thông báo 3 hãng:</b>\n"
-        "🔹 <b>SPX Express</b> (Ví dụ: <code>SPXVN06694936904A</code>)\n"
-        "🔹 <b>VNPost / EMS</b> (Ví dụ: <code>EB123456789VN</code>)\n"
-        "🔹 <b>Giao Hàng Tiết Kiệm - GHTK</b> (Ví dụ: <code>S22784532</code>)\n\n"
-        "<i>(Lưu ý: ViettelPost hiện không hỗ trợ)</i>\n\n"
+        "🚚 <b>XIN CHÀO! ĐÂY LÀ BOT THEO DÕI ĐƠN HÀNG ĐA HÃNG (MIỄN PHÍ 100%)</b>\n\n"
+        "✨ <b>Hỗ trợ tra cứu & tự động thông báo 7 hãng:</b>\n"
+        "🔹 <b>SPX Express</b> (VD: <code>SPXVN06694936904A</code>)\n"
+        "🔹 <b>VNPost / EMS</b> (VD: <code>EB123456789VN</code>)\n"
+        "🔹 <b>Giao Hàng Tiết Kiệm - GHTK</b> (VD: <code>S22784532</code>)\n"
+        "🔹 <b>LEX / Lazada Express</b> (VD: <code>LEXVN0123456789</code> hoặc <code>LMP...VNA</code>)\n"
+        "🔹 <b>J&amp;T Express</b> (VD: <code>842607609676-3900</code> — mã kèm 4 số cuối SĐT)\n"
+        "🔹 <b>FUTA Express (Phương Trang)</b> (VD: <code>FX0000392636887</code>)\n\n"
+        "<i>(Lưu ý: ViettelPost, GHN, BEST Express hiện không hỗ trợ tự động)</i>\n\n"
         "✨ <b>Cách dùng cực kỳ đơn giản:</b>\n"
         "👉 Bạn chỉ cần <b>gửi thẳng mã vận đơn</b> hoặc kèm tên / ghi chú (ví dụ: <code>SPXVN06694936904A Quần Jean</code>).\n"
+        "👉 Với <b>J&amp;T Express</b>, gửi dạng <code>MãĐơn-4SốCuốiSĐT</code> (hoặc gửi mã trước rồi nhắn 4 số cuối sau).\n"
         "👉 Có thể gửi <b>nhiều dòng trong cùng một tin nhắn</b> (mỗi dòng 1 mã kèm ghi chú), bot sẽ tự động thêm toàn bộ vào danh sách theo dõi!\n\n"
         "📌 <b>Danh sách lệnh:</b>\n"
         "🔹 /list - Xem danh sách đơn đang theo dõi & ngày dự kiến giao thực tế\n"
@@ -173,15 +200,30 @@ def extract_tracking_items(text: str) -> list:
             unique.append((c, lbl))
     return unique
 
-async def process_tracking_request(update: Update, tracking_number: str, label: str):
+async def process_tracking_request(update: Update, tracking_number: str, label: str, context: ContextTypes.DEFAULT_TYPE = None):
     """Xử lý tra cứu và lưu đơn đa hãng vào database."""
     chat_id = update.effective_chat.id
     carrier = detect_carrier(tracking_number)
 
-    # Nếu là ViettelPost: thông báo ngay không hỗ trợ và không lưu vào DB
-    if carrier == "VTP":
+    # Nếu thuộc hãng không hỗ trợ tự động (ViettelPost, GHN, BEST): báo ngay và không lưu DB
+    if carrier in UNSUPPORTED_CARRIERS:
         await update.message.reply_text(
-            f"❌ <b>Đơn hàng của vtpost không hỗ trợ.</b>\n📦 Mã đơn: <code>{html.escape(tracking_number)}</code>",
+            get_unsupported_message(carrier, tracking_number),
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    # Nếu là mã J&T 12 số đầu 8 nhưng quên kèm -4SốCuốiSĐT: lưu tạm & nhắc người dùng nhập 4 số cuối
+    if carrier == "JT" and re.match(r'^8\d{11}$', tracking_number):
+        if context is not None and context.user_data is not None:
+            context.user_data["pending_jt"] = (tracking_number, label)
+        code_esc = html.escape(tracking_number)
+        await update.message.reply_text(
+            f"⚠️ <b>Bạn quên thêm <code>-4SốCuốiSĐT</code> cho đơn J&amp;T Express!</b>\n"
+            f"📦 Mã đơn: <code>{code_esc}</code>\n\n"
+            f"👉 Bạn chỉ cần nhắn <b>4 số cuối SĐT</b> người nhận/người gửi ngay bên dưới (VD: <code>3900</code>), "
+            f"bot sẽ tự ghép thành <code>{code_esc}-3900</code> và tra cứu ngay!\n"
+            f"<i>(Lưu ý: Nếu đây là đơn ViettelPost thì đơn hàng của vtpost không hỗ trợ).</i>",
             parse_mode=ParseMode.HTML
         )
         return
@@ -192,18 +234,30 @@ async def process_tracking_request(update: Update, tracking_number: str, label: 
     loop = asyncio.get_running_loop()
     info = await loop.run_in_executor(None, fetch_tracking_unified, tracking_number, label, carrier)
 
-    if not info or info.get("unsupported") or info.get("carrier") == "VTP":
-        if info and (info.get("unsupported") or info.get("carrier") == "VTP"):
-            await status_msg.edit_text(
-                f"❌ <b>Đơn hàng của vtpost không hỗ trợ.</b>\n📦 Mã đơn: <code>{html.escape(tracking_number)}</code>",
-                parse_mode=ParseMode.HTML
-            )
-            return
+    if not info:
+        hint = (
+            "1. Đảm bảo mã vận đơn chính xác.\n"
+            "2. Nếu đơn vừa mới tạo, bưu cục có thể cần ít phút để đồng bộ dữ liệu."
+        )
+        if carrier == "JT":
+            hint += "\n3. Với J&amp;T Express, kiểm tra đúng 4 số cuối SĐT (dạng <code>MãĐơn-4SốCuối</code>) và lưu ý đơn quá cũ có thể đã bị hãng lưu trữ."
         await status_msg.edit_text(
             f"❌ Không tìm thấy thông tin cho mã: <code>{html.escape(tracking_number)}</code> trên hệ thống {carrier_name}.\n\n"
-            "⚠️ <b>Gợi ý kiểm tra:</b>\n"
-            f"1. Đảm bảo mã vận đơn chính xác.\n"
-            f"2. Nếu đơn vừa mới tạo, bưu cục có thể cần ít phút để đồng bộ dữ liệu.",
+            f"⚠️ <b>Gợi ý kiểm tra:</b>\n{hint}",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    if info.get("unsupported") or info.get("carrier") in UNSUPPORTED_CARRIERS:
+        await status_msg.edit_text(
+            get_unsupported_message(info.get("carrier", carrier), tracking_number),
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    if info.get("phone_error"):
+        await status_msg.edit_text(
+            format_carrier_card(info),
             parse_mode=ParseMode.HTML
         )
         return
@@ -238,7 +292,7 @@ async def process_tracking_request(update: Update, tracking_number: str, label: 
     )
 
     card += "\n\n🔔 <i>Bot đã bật tự động theo dõi cho đơn hàng này!</i>"
-    card += f"\n👉 Xem hành trình: /check_{info['tracking_number']}"
+    card += f"\n👉 Xem hành trình: {format_check_command(info['tracking_number'])}"
     btn_name = f"🔍 Xem full hành trình" + (f" ({label})" if label else "")
     keyboard = [[InlineKeyboardButton(btn_name, callback_data=f"journey:{info['tracking_number']}")]]
     await status_msg.edit_text(card, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML)
@@ -260,8 +314,10 @@ async def process_multiple_tracking_requests(update: Update, items: list):
 
     async def fetch_one(code: str, lbl: str):
         carrier = detect_carrier(code)
-        if carrier == "VTP":
-            return (code, lbl, {"carrier": "VTP", "unsupported": True, "latest_status": "Đơn hàng của vtpost không hỗ trợ"}, carrier)
+        if carrier in UNSUPPORTED_CARRIERS:
+            return (code, lbl, {"carrier": carrier, "unsupported": True, "latest_status": UNSUPPORTED_SHORT_MESSAGES.get(carrier, "")}, carrier)
+        if carrier == "JT" and re.match(r'^8\d{11}$', code):
+            return (code, lbl, {"carrier": "JT", "needs_phone": True}, carrier)
         async with sem:
             try:
                 info = await loop.run_in_executor(None, fetch_tracking_unified, code, lbl, carrier)
@@ -281,14 +337,31 @@ async def process_multiple_tracking_requests(update: Update, items: list):
     for idx, (code, lbl, info, carrier_detected) in enumerate(results, 1):
         code_escaped = html.escape(code)
         lbl_escaped = html.escape(lbl)
-        label_part = f" ({lbl_escaped})" if lbl_escaped and lbl_escaped.lower() not in ("đơn hàng", "đơn", "none", "", "spx", "ghtk", "vtp", "ems") else ""
+        label_part = f" ({lbl_escaped})" if lbl_escaped and lbl_escaped.lower() not in ("đơn hàng", "đơn", "none", "", "spx", "ghtk", "vtp", "ems", "lex", "jt", "futa") else ""
         carrier_name = CARRIER_NAMES.get(carrier_detected, "Vận chuyển")
         carrier_badge = f"[{carrier_name}] "
 
-        if carrier_detected == "VTP" or (info and (info.get("unsupported") or info.get("carrier") == "VTP")):
+        if carrier_detected in UNSUPPORTED_CARRIERS or (info and (info.get("unsupported") or info.get("carrier") in UNSUPPORTED_CARRIERS)):
+            c_unsup = (info.get("carrier") if info else None) or carrier_detected
+            c_name = CARRIER_NAMES.get(c_unsup, c_unsup)
+            unsup_txt = html.escape(UNSUPPORTED_SHORT_MESSAGES.get(c_unsup, f"Đơn hàng của {c_name} không hỗ trợ"))
             lines.append(
-                f"<b>{idx}.</b> [ViettelPost] <code>{code_escaped}</code>{label_part}\n"
-                f"   ❌ <i>Đơn hàng của vtpost không hỗ trợ</i>\n"
+                f"<b>{idx}.</b> [{c_name}] <code>{code_escaped}</code>{label_part}\n"
+                f"   ❌ <i>{unsup_txt}</i>\n"
+            )
+            continue
+
+        if info and info.get("needs_phone"):
+            lines.append(
+                f"<b>{idx}.</b> [J&amp;T Express] <code>{code_escaped}</code>{label_part}\n"
+                f"   ⚠️ <i>Thiếu 4 số cuối SĐT (vui lòng gửi dạng <code>{code_escaped}-XXXX</code>)</i>\n"
+            )
+            continue
+
+        if info and info.get("phone_error"):
+            lines.append(
+                f"<b>{idx}.</b> [J&amp;T Express] <code>{code_escaped}</code>{label_part}\n"
+                f"   ❌ <i>Sai 4 số cuối SĐT (vui lòng kiểm tra lại)</i>\n"
             )
             continue
 
@@ -334,7 +407,7 @@ async def process_multiple_tracking_requests(update: Update, items: list):
                 f"   📌 Trạng thái: {status_text}\n"
                 f"   🕒 Cập nhật: {t_str}\n"
                 f"   ✅ Đã bật tự động theo dõi\n"
-                f"   👉 Xem hành trình: /check_{code}\n"
+                f"   👉 Xem hành trình: {format_check_command(info['tracking_number'])}\n"
             )
 
     lines.append("━━━━━━━━━━━━━━━━━━━━━━")
@@ -351,32 +424,41 @@ async def process_multiple_tracking_requests(update: Update, items: list):
 async def send_full_journey(chat_id: int, code: str, context: ContextTypes.DEFAULT_TYPE, label: str = ""):
     """Tra cứu và gửi toàn bộ hành trình chi tiết của đơn hàng (đa hãng)."""
     carrier = detect_carrier(code)
-    if carrier == "VTP":
+    if carrier in UNSUPPORTED_CARRIERS:
         await context.bot.send_message(
-            chat_id=chat_id, 
-            text=f"❌ <b>Đơn hàng của vtpost không hỗ trợ.</b>\n📦 Mã đơn: <code>{html.escape(code)}</code>",
+            chat_id=chat_id,
+            text=get_unsupported_message(carrier, code),
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    if carrier == "JT" and re.match(r'^8\d{11}$', code):
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"⚠️ Đơn J&amp;T Express <code>{html.escape(code)}</code> cần kèm 4 số cuối SĐT (dạng <code>{html.escape(code)}-XXXX</code>).",
             parse_mode=ParseMode.HTML
         )
         return
 
     carrier_name = CARRIER_NAMES.get(carrier, "Vận chuyển")
     status_msg = await context.bot.send_message(
-        chat_id=chat_id, 
-        text=f"⏳ Đang tải toàn bộ hành trình cho mã <code>{html.escape(code)}</code> ({carrier_name})...", 
+        chat_id=chat_id,
+        text=f"⏳ Đang tải toàn bộ hành trình cho mã <code>{html.escape(code)}</code> ({carrier_name})...",
         parse_mode=ParseMode.HTML
     )
     loop = asyncio.get_running_loop()
     info = await loop.run_in_executor(None, fetch_tracking_unified, code, label, carrier)
 
-    if not info or info.get("unsupported") or info.get("carrier") == "VTP":
-        if info and (info.get("unsupported") or info.get("carrier") == "VTP"):
-            await status_msg.edit_text(
-                f"❌ <b>Đơn hàng của vtpost không hỗ trợ.</b>\n📦 Mã đơn: <code>{html.escape(code)}</code>",
-                parse_mode=ParseMode.HTML
-            )
-            return
+    if not info:
         await status_msg.edit_text(
             f"❌ Không tìm thấy thông tin cho mã: <code>{html.escape(code)}</code> trên hệ thống {carrier_name}.",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    if info.get("unsupported") or info.get("carrier") in UNSUPPORTED_CARRIERS:
+        await status_msg.edit_text(
+            get_unsupported_message(info.get("carrier", carrier), code),
             parse_mode=ParseMode.HTML
         )
         return
@@ -394,11 +476,11 @@ async def track_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.args:
         tracking_number = context.args[0].strip().upper()
         label = " ".join(context.args[1:]).strip() if len(context.args) > 1 else ""
-        await process_tracking_request(update, tracking_number, label)
+        await process_tracking_request(update, tracking_number, label, context)
     else:
         await update.message.reply_text(
             "💡 <b>MẸO TIỆN LỢI:</b> Bạn không cần gõ lệnh <code>/track</code> nữa!\n\n"
-            "👉 Hãy gửi thẳng mã vận đơn vào khung chat (VD: <code>SPXVN06694936904A</code> hoặc <code>EB123456789VN</code>), bot sẽ tự động nhận diện hãng và theo dõi ngay lập tức.",
+            "👉 Hãy gửi thẳng mã vận đơn vào khung chat (VD: <code>SPXVN06694936904A</code>, <code>LEXVN0123456789</code>, <code>842607609676-3900</code> hoặc <code>FX0000392636887</code>), bot sẽ tự động nhận diện hãng và theo dõi ngay lập tức.",
             parse_mode=ParseMode.HTML
         )
 
@@ -423,7 +505,7 @@ async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not rows:
             await update.message.reply_text(
                 "📭 Hiện tại bạn không có đơn hàng nào đang theo dõi.\n"
-                "👉 Hãy gửi mã vận đơn (SPX, VNPost/EMS, GHTK) để thêm đơn nhé!",
+                "👉 Hãy gửi mã vận đơn (SPX, VNPost/EMS, GHTK, LEX, J&amp;T, FUTA) để thêm đơn nhé!",
                 parse_mode=ParseMode.HTML
             )
             return
@@ -440,8 +522,8 @@ async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             c = r["tracking_number"]
             l = r["label"] or ""
             carrier = r.get("carrier") or detect_carrier(c)
-            if carrier == "VTP":
-                return (r, {"carrier": "VTP", "unsupported": True})
+            if carrier in UNSUPPORTED_CARRIERS:
+                return (r, {"carrier": carrier, "unsupported": True})
             async with sem:
                 try:
                     info = await loop.run_in_executor(None, fetch_tracking_unified, c, l, carrier)
@@ -459,14 +541,14 @@ async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             code_escaped = html.escape(code)
             lbl = (r["label"] or "").strip()
             lbl_escaped = html.escape(lbl)
-            label_part = f" ({lbl_escaped})" if lbl_escaped and lbl_escaped.lower() not in ("đơn hàng", "đơn", "none", "", "spx", "ghtk", "vtp", "ems") else ""
+            label_part = f" ({lbl_escaped})" if lbl_escaped and lbl_escaped.lower() not in ("đơn hàng", "đơn", "none", "", "spx", "ghtk", "vtp", "ems", "lex", "jt", "futa") else ""
 
             carrier = r.get("carrier") or detect_carrier(code)
-            if carrier == "VTP" or (info and info.get("unsupported")):
+            if carrier in UNSUPPORTED_CARRIERS or (info and info.get("unsupported")):
                 await remove_tracking(chat_id, code)
                 continue
 
-            if info:
+            if info and not info.get("phone_error") and not info.get("needs_phone"):
                 carrier = info.get("carrier", carrier)
                 carrier_name = info.get("carrier_name") or CARRIER_NAMES.get(carrier, "Vận chuyển")
                 st_raw = info.get("latest_status") or ""
@@ -513,7 +595,7 @@ async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"<b>{idx}.</b> {carrier_badge}<code>{code_escaped}</code>{edd_badge}{label_part}\n"
                     f"   📌 Trạng thái: {status_text}\n"
                     f"   🕒 Cập nhật: {t_str}\n"
-                    f"   👉 Xem hành trình: /check_{code}\n"
+                    f"   👉 Xem hành trình: {format_check_command(code)}\n"
                 )
 
         full_text = "\n".join(lines)
@@ -655,14 +737,20 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 async def handle_quick_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Xử lý lệnh nhanh dạng /check_<MÃ> hoặc /untrack_<MÃ> khi người dùng bấm vào tin nhắn."""
     text = (update.message.text or "").strip()
+    # Bỏ đuôi @botusername nếu bấm trong group chat
+    cmd_part = text.split()[0].split("@")[0]
     chat_id = update.effective_chat.id
 
-    if text.startswith("/check_"):
-        code = text.replace("/check_", "").strip().upper()
+    if cmd_part.startswith("/check_"):
+        raw_code = cmd_part.replace("/check_", "", 1).strip().upper()
+        code = normalize_quick_code(raw_code)
         await send_full_journey(chat_id, code, context)
-    elif text.startswith("/untrack_"):
-        code = text.replace("/untrack_", "").strip().upper()
+    elif cmd_part.startswith("/untrack_"):
+        raw_code = cmd_part.replace("/untrack_", "", 1).strip().upper()
+        code = normalize_quick_code(raw_code)
         success = await remove_tracking(chat_id, code)
+        if not success and code != raw_code:
+            success = await remove_tracking(chat_id, raw_code)
         code_escaped = html.escape(code)
         if success:
             await update.message.reply_text(f"🗑 Đã dừng theo dõi đơn <code>{code_escaped}</code> thành công.", parse_mode=ParseMode.HTML)
@@ -672,16 +760,24 @@ async def handle_quick_command(update: Update, context: ContextTypes.DEFAULT_TYP
 async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     Tự động nhận diện khi người dùng gửi tin nhắn chứa 1 hoặc nhiều mã vận đơn đa hãng.
-    Hỗ trợ gửi nhiều dòng trong cùng một tin nhắn (mỗi dòng 1 mã kèm ghi chú).
+    Hỗ trợ ghép tự động 4 số cuối SĐT cho đơn J&T Express nếu người dùng vừa gửi mã trước đó.
     """
     text = (update.message.text or "").strip()
+
+    # Hỗ trợ luồng 2 bước cho J&T Express: vừa gửi mã 842607609676 -> gửi tiếp 3900
+    if re.match(r'^\d{4}$', text) and context.user_data and context.user_data.get("pending_jt"):
+        pending_code, pending_label = context.user_data.pop("pending_jt")
+        combined_code = f"{pending_code}-{text}"
+        await process_tracking_request(update, combined_code, pending_label, context)
+        return
 
     items = extract_tracking_items(text)
     if not items:
         await update.message.reply_text(
             "💡 <b>HƯỚNG DẪN NHANH:</b>\n\n"
-            "• Gửi thẳng mã vận đơn (VD: <code>SPXVN06694936904A Quần Jean</code> hoặc <code>EB123456789VN</code>) để theo dõi tự động.\n"
-            "• Hỗ trợ: <b>SPX Express, VNPost / EMS, GHTK</b> (ViettelPost không hỗ trợ).\n"
+            "• Gửi thẳng mã vận đơn (VD: <code>SPXVN06694936904A Quần Jean</code>, <code>LEXVN0123456789</code>, <code>842607609676-3900</code> hoặc <code>FX0000392636887</code>) để theo dõi tự động.\n"
+            "• Hỗ trợ: <b>SPX Express, VNPost / EMS, GHTK, LEX, J&amp;T Express, FUTA Express</b>.\n"
+            "• <i>(ViettelPost, GHN, BEST Express hiện không hỗ trợ tự động).</i>\n"
             "• Có thể gửi <b>nhiều dòng cùng lúc</b> (mỗi dòng 1 mã kèm ghi chú) để thêm toàn bộ vào danh sách!\n"
             "• Gõ lệnh /list để xem danh sách đơn & ngày dự kiến giao.\n"
             "• Gõ lệnh /untrack để chọn hủy theo dõi đơn hàng bằng nút bấm.\n"
@@ -692,7 +788,7 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     if len(items) == 1:
         tracking_number, label = items[0]
-        await process_tracking_request(update, tracking_number, label)
+        await process_tracking_request(update, tracking_number, label, context)
     else:
         await process_multiple_tracking_requests(update, items)
 
@@ -718,15 +814,17 @@ async def poll_spx_updates_job(context: ContextTypes.DEFAULT_TYPE):
         label = row["label"]
         last_time = row["last_timestamp"]
         carrier = row.get("carrier") or detect_carrier(code)
-        if carrier == "VTP":
+        if carrier in UNSUPPORTED_CARRIERS:
             await remove_tracking(chat_id, code)
-            logger.info(f"Đã tự động dọn dẹp đơn ViettelPost không hỗ trợ: {code} (chat_id: {chat_id})")
+            logger.info(f"Đã tự động dọn dẹp đơn {carrier} không hỗ trợ: {code} (chat_id: {chat_id})")
             continue
 
         info = await loop.run_in_executor(None, fetch_tracking_unified, code, label, carrier)
-        if not info or info.get("unsupported") or info.get("carrier") == "VTP":
-            if info and (info.get("unsupported") or info.get("carrier") == "VTP"):
+        if not info or info.get("unsupported") or info.get("carrier") in UNSUPPORTED_CARRIERS:
+            if info and (info.get("unsupported") or info.get("carrier") in UNSUPPORTED_CARRIERS):
                 await remove_tracking(chat_id, code)
+            continue
+        if info.get("phone_error") or info.get("needs_phone"):
             continue
 
         is_done = bool(info.get("is_completed"))
@@ -829,7 +927,7 @@ def main():
         first=15 # Quét lần đầu sau 15 giây kể từ khi bật bot
     )
 
-    print(f"\n🚀 Bot Đa Hãng Telegram (SPX, VNPost, GHTK) đang chạy!")
+    print(f"\n🚀 Bot Đa Hãng Telegram (SPX, VNPost/EMS, GHTK, LEX, J&T, FUTA) đang chạy!")
     print(f"⏱  Chu kỳ quét tự động: {POLL_INTERVAL_MINUTES} phút/lần.")
     print(f"👉 Mở Telegram và nhắn mã vận đơn cho bot để bắt đầu!\n")
 
